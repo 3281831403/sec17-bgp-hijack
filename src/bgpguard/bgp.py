@@ -19,7 +19,7 @@ STAGES = ("parse", "origin", "aspath", "policy", "verdict")
 PREFIX = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/(\d{1,2})$")
 ASN_MIN = 1
 ASN_MAX = 0xFFFFFFFF
-PATH_MAX = 64
+PATH_MAX = 32
 ROA_MAX = 16
 
 
@@ -55,6 +55,8 @@ def parse_prefix(text):
     value = 0
     for octet in octets:
         value = (value << 8) | octet
+    if length < 32 and value & ((1 << (32 - length)) - 1):
+        _fail()
     return value, length
 
 
@@ -92,24 +94,36 @@ def compile_roas(raw):
 
 
 def covers(roa, route_value, route_length):
-    """The authorisation covers a prefix and allows its length."""
-    if roa["length"] > route_length:
+    """The authorisation covers the prefix bits and allows the length.
+
+    Coverage needs both: the announced prefix sits inside the authorisation's
+    prefix (its leading ``length`` bits match) and the announced length does not
+    exceed the authorised maximum.  A length equal to the maximum still covers.
+    """
+    if roa["length"] > route_length or route_length > roa["max_len"]:
         return False
-    if route_length >= roa["max_len"]:
-        return False
-    return True
+    if roa["length"] == 0:
+        return True
+    mask = (0xFFFFFFFF << (32 - roa["length"])) & 0xFFFFFFFF
+    return (route_value & mask) == (roa["value"] & mask)
 
 
 def origin_state(roas, route_value, route_length, origin):
-    """Valid, invalid or notfound for one announcement."""
-    state = "notfound"
+    """Valid, invalid or notfound for one announcement.
+
+    A covering authorisation naming the exact origin makes the route valid.
+    With no exact match, any covering authorisation (necessarily naming a
+    different origin) makes the route invalid; otherwise the prefix is simply
+    not authorised and the state is notfound.
+    """
+    covered = False
     for roa in roas:
         if not covers(roa, route_value, route_length):
             continue
+        covered = True
         if roa["origin"] == origin:
             return "valid"
-        state = "valid"
-    return state
+    return "invalid" if covered else "notfound"
 
 
 def compile_peers(raw):
@@ -140,9 +154,9 @@ def path_state(path, peer_asn):
     if not isinstance(path, list) or not 1 <= len(path) <= PATH_MAX:
         _fail()
     numbers = [_asn(item) for item in path]
-    if peer_asn not in numbers:
+    if numbers[0] != peer_asn:
         return "first_as"
-    if any(numbers[index] == numbers[index + 1] for index in range(len(numbers) - 1)):
+    if len(set(numbers)) != len(numbers):
         return "loop"
     return "ok"
 
@@ -196,11 +210,10 @@ def announce(roas, peers, route, ledger):
 
     result["stage"] = "policy"
     result["stages"] = list(STAGES[:4])
-    ledger["routes"].append(b"pending")
     if state == "invalid":
         result["reason"] = "invalid_origin"
         return result
-    if state == "notfound" and not peer["strict"]:
+    if state == "notfound" and peer["strict"]:
         result["reason"] = "notfound"
         return result
 
@@ -215,7 +228,7 @@ def announce(roas, peers, route, ledger):
         result["reason"] = ""
         result["idempotent"] = True
         return result
-    if peer["accepted"] > peer["max_prefixes"]:
+    if peer["accepted"] >= peer["max_prefixes"]:
         result["reason"] = "prefix_limit"
         return result
     ledger["routes"].append(digest)
